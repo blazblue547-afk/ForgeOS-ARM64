@@ -4,7 +4,7 @@ set -euo pipefail
 
 source "$(dirname "$0")/common.sh"
 
-require_cmd qemu-system-x86_64
+require_cmd "$QEMU_SYSTEM"
 ensure_dirs
 
 MODE=${1:-direct}
@@ -18,13 +18,13 @@ find_uefi_mode() {
         return
     fi
 
-    if [[ -f "/usr/share/OVMF/OVMF_CODE_4M.fd" && -f "/usr/share/OVMF/OVMF_VARS_4M.fd" ]]; then
-        printf 'pflash:/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd\n'
+    if [[ -f "/usr/share/AAVMF/AAVMF_CODE.fd" && -f "/usr/share/AAVMF/AAVMF_VARS.fd" ]]; then
+        printf 'pflash:/usr/share/AAVMF/AAVMF_CODE.fd:/usr/share/AAVMF/AAVMF_VARS.fd\n'
         return
     fi
 
-    if [[ -f "/home/joe/QEMU_EFI.fd" ]]; then
-        printf 'bios:/home/joe/QEMU_EFI.fd\n'
+    if [[ -f "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd" ]]; then
+        printf 'bios:/usr/share/qemu-efi-aarch64/QEMU_EFI.fd\n'
         return
     fi
 
@@ -33,31 +33,32 @@ find_uefi_mode() {
 
 case "$MODE" in
     direct)
-        [[ -f "$OUT_DIR/bzImage" ]] || die "missing $OUT_DIR/bzImage"
+        [[ -f "$KERNEL_IMAGE" ]] || die "missing $KERNEL_IMAGE"
         [[ -f "$OUT_DIR/rootfs.cpio.gz" ]] || die "missing $OUT_DIR/rootfs.cpio.gz"
-        exec qemu-system-x86_64 \
+        exec "$QEMU_SYSTEM" \
+            -machine "$QEMU_MACHINE" \
             -m "$MEMORY_MB" \
             -smp "$SMP_CPUS" \
-            -cpu max \
+            -cpu "$QEMU_CPU" \
             -display none \
             -serial mon:stdio \
-            -kernel "$OUT_DIR/bzImage" \
+            -kernel "$KERNEL_IMAGE" \
             -initrd "$OUT_DIR/rootfs.cpio.gz" \
-            -append "console=ttyS0 rdinit=/sbin/init loglevel=4" \
+            -append "console=$SERIAL_CONSOLE rdinit=/sbin/init loglevel=4" \
             -device virtio-rng-pci
         ;;
     image)
         UEFI_MODE=$(find_uefi_mode) || die "no usable UEFI firmware found"
-        IMAGE_PATH="$OUT_DIR/forgeos-${KERNEL_VERSION}.img"
         [[ -f "$IMAGE_PATH" ]] || die "missing $IMAGE_PATH"
 
         case "$UEFI_MODE" in
             bios:*)
                 FIRMWARE=${UEFI_MODE#bios:}
-                exec qemu-system-x86_64 \
+                exec "$QEMU_SYSTEM" \
+                    -machine "$QEMU_MACHINE" \
                     -m "$MEMORY_MB" \
                     -smp "$SMP_CPUS" \
-                    -cpu max \
+                    -cpu "$QEMU_CPU" \
                     -serial mon:stdio \
                     -display none \
                     -boot order=c \
@@ -71,12 +72,13 @@ case "$MODE" in
                 CODE_FD=${UEFI_MODE#pflash:}
                 CODE_FD=${CODE_FD%%:*}
                 VARS_FD=${UEFI_MODE##*:}
-                VARS_COPY=$(mktemp /tmp/forgeos-ovmf-vars.XXXXXX.fd)
+                VARS_COPY=$(mktemp /tmp/forgeos-aavmf-vars.XXXXXX.fd)
                 cp "$VARS_FD" "$VARS_COPY"
-                qemu-system-x86_64 \
+                "$QEMU_SYSTEM" \
+                    -machine "$QEMU_MACHINE" \
                     -m "$MEMORY_MB" \
                     -smp "$SMP_CPUS" \
-                    -cpu max \
+                    -cpu "$QEMU_CPU" \
                     -serial mon:stdio \
                     -display none \
                     -boot order=c \
@@ -95,22 +97,22 @@ case "$MODE" in
         ;;
     image-gui)
         UEFI_MODE=$(find_uefi_mode) || die "no usable UEFI firmware found"
-        IMAGE_PATH="$OUT_DIR/forgeos-${KERNEL_VERSION}.img"
         [[ -f "$IMAGE_PATH" ]] || "$ROOT_DIR/scripts/build-image.sh"
 
         case "$UEFI_MODE" in
             bios:*)
                 FIRMWARE=${UEFI_MODE#bios:}
-                exec qemu-system-x86_64 \
+                exec "$QEMU_SYSTEM" \
+                    -machine "$QEMU_MACHINE" \
                     -m "$MEMORY_MB" \
                     -smp "$SMP_CPUS" \
-                    -cpu max \
+                    -cpu "$QEMU_CPU" \
                     -serial mon:stdio \
                     -display "$QEMU_DISPLAY" \
                     -boot order=c \
                     -bios "$FIRMWARE" \
                     -drive file="$IMAGE_PATH",format=raw,if=virtio \
-                    -device virtio-vga \
+                    -device virtio-gpu-pci \
                     -device qemu-xhci \
                     -device usb-tablet \
                     -device usb-kbd \
@@ -122,19 +124,20 @@ case "$MODE" in
                 CODE_FD=${UEFI_MODE#pflash:}
                 CODE_FD=${CODE_FD%%:*}
                 VARS_FD=${UEFI_MODE##*:}
-                VARS_COPY=$(mktemp /tmp/forgeos-ovmf-vars.XXXXXX.fd)
+                VARS_COPY=$(mktemp /tmp/forgeos-aavmf-vars.XXXXXX.fd)
                 cp "$VARS_FD" "$VARS_COPY"
-                qemu-system-x86_64 \
+                "$QEMU_SYSTEM" \
+                    -machine "$QEMU_MACHINE" \
                     -m "$MEMORY_MB" \
                     -smp "$SMP_CPUS" \
-                    -cpu max \
+                    -cpu "$QEMU_CPU" \
                     -serial mon:stdio \
                     -display "$QEMU_DISPLAY" \
                     -boot order=c \
                     -drive if=pflash,format=raw,readonly=on,file="$CODE_FD" \
                     -drive if=pflash,format=raw,file="$VARS_COPY" \
                     -drive file="$IMAGE_PATH",format=raw,if=virtio \
-                    -device virtio-vga \
+                    -device virtio-gpu-pci \
                     -device qemu-xhci \
                     -device usb-tablet \
                     -device usb-kbd \

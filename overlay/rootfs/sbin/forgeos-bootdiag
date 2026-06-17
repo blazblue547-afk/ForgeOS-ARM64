@@ -149,7 +149,7 @@ write_marker() {
         print_file "proc consoles" /proc/consoles
         print_file "active console" /sys/class/tty/console/active
         print_cmd "foreground vt" fgconsole
-        print_cmd "tty devices" ls -l /dev/console /dev/tty /dev/tty0 /dev/tty1 /dev/ttyS0
+        print_cmd "tty devices" ls -l /dev/console /dev/tty /dev/tty0 /dev/tty1 /dev/ttyAMA0
         print_cmd "block devices" ls -l /dev/sd* /dev/vd* /dev/nvme* /dev/mmcblk*
         print_cmd "disk labels" ls -l /dev/disk/by-label /dev/disk/by-partlabel
         print_cmd "blkid" blkid

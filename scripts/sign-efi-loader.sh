@@ -7,7 +7,7 @@ source "$(dirname "$0")/common.sh"
 usage() {
     cat <<'EOF'
 Usage:
-  sign-efi-loader.sh [input-bzImage] [output-efi]
+  sign-efi-loader.sh [input-Image] [output-efi]
 
 Environment:
   SECURE_BOOT=1              Sign the loader instead of copying it unsigned.
@@ -24,8 +24,8 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     exit 0
 fi
 
-INPUT=${1:-"$OUT_DIR/bzImage"}
-OUTPUT=${2:-"$OUT_DIR/BOOTX64.EFI"}
+INPUT=${1:-"$KERNEL_IMAGE"}
+OUTPUT=${2:-"$EFI_LOADER"}
 
 [[ -f "$INPUT" ]] || die "missing EFI stub kernel: $INPUT"
 mkdir -p "$(dirname "$OUTPUT")"

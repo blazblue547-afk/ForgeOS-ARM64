@@ -1,8 +1,8 @@
-# ForgeOS Installer
+# ForgeOS ARM64 Installer
 
 ForgeOS currently ships with a host-side installer script:
 
-- [scripts/install-to-disk.sh](/home/joe/forgeos/scripts/install-to-disk.sh)
+- [scripts/install-to-disk.sh](../scripts/install-to-disk.sh)
 
 It installs the built raw ForgeOS image to a real block device from an existing Linux host.
 
@@ -21,28 +21,28 @@ It installs the built raw ForgeOS image to a real block device from an existing 
 List candidate disks:
 
 ```bash
-cd /home/joe/forgeos
+cd ForgeOS-ARM64
 make list-disks
 ```
 
 Install to a disk:
 
 ```bash
-cd /home/joe/forgeos
+cd ForgeOS-ARM64
 sudo make install DISK=/dev/nvme0n1
 ```
 
 Non-interactive install:
 
 ```bash
-cd /home/joe/forgeos
+cd ForgeOS-ARM64
 sudo make install DISK=/dev/sdc INSTALL_ARGS="--yes --unmount"
 ```
 
 Install without expanding the root filesystem:
 
 ```bash
-cd /home/joe/forgeos
+cd ForgeOS-ARM64
 sudo make install DISK=/dev/sdc INSTALL_ARGS="--no-expand-root"
 ```
 
@@ -65,7 +65,7 @@ Optional arguments:
 To install a Secure Boot-compatible image, build it with a signed EFI loader first:
 
 ```bash
-cd /home/joe/forgeos
+cd ForgeOS-ARM64
 make secure-boot-keys
 SECURE_BOOT=1 \
 SECURE_BOOT_KEY=out/secure-boot/ForgeOS.key \
@@ -74,7 +74,7 @@ make image
 sudo make install DISK=/dev/sdc
 ```
 
-Enroll `out/secure-boot/ForgeOS.cer` in the target firmware Secure Boot database, or through a trusted shim/MOK flow, before booting with Secure Boot enabled. Without that enrollment, firmware should reject `EFI/BOOT/BOOTX64.EFI` even though it is signed.
+Enroll `out/secure-boot/ForgeOS.cer` in the target firmware Secure Boot database, or through a trusted shim/MOK flow, before booting with Secure Boot enabled. Without that enrollment, firmware should reject `EFI/BOOT/BOOTAA64.EFI` even though it is signed.
 
 ## Safety Notes
 

@@ -7,7 +7,7 @@ source "$(dirname "$0")/common.sh"
 require_cmd find openssl rsync
 ensure_dirs
 
-GNOME_DEBIAN_ARCH=${GNOME_DEBIAN_ARCH:-amd64}
+GNOME_DEBIAN_ARCH=${GNOME_DEBIAN_ARCH:-$DEBIAN_ARCH}
 GNOME_COMPONENTS=${GNOME_COMPONENTS:-main,contrib,non-free-firmware}
 GNOME_BOOTSTRAP_TOOL=${GNOME_BOOTSTRAP_TOOL:-auto}
 GNOME_USER=${GNOME_USER:-forge}
@@ -237,10 +237,10 @@ configure_identity() {
     mkdir -p "$ROOTFS_STAGING_DIR/etc/default"
     printf 'forgeos\n' > "$ROOTFS_STAGING_DIR/etc/hostname"
     cat > "$ROOTFS_STAGING_DIR/etc/os-release" <<EOF
-NAME=ForgeOS
-ID=forgeos
+NAME=ForgeOS ARM64
+ID=forgeos-arm64
 ID_LIKE=debian
-PRETTY_NAME="ForgeOS GNOME ($GNOME_SUITE userland)"
+PRETTY_NAME="ForgeOS ARM64 GNOME ($GNOME_SUITE userland)"
 VERSION_CODENAME=$GNOME_SUITE
 EOF
     printf 'LANG=en_US.UTF-8\n' > "$ROOTFS_STAGING_DIR/etc/default/locale"
@@ -251,8 +251,8 @@ EOF
 msg "assembling GNOME root filesystem"
 BOOTSTRAP_TOOL=$(choose_bootstrap_tool)
 
-[[ "$ARCH" == "x86_64" ]] || die "GNOME rootfs currently supports ARCH=x86_64 only"
-[[ -f "$OUT_DIR/bzImage" ]] || "$ROOT_DIR/scripts/build-kernel.sh"
+[[ "$ARCH" == "arm64" ]] || die "GNOME rootfs currently supports ARCH=arm64 only"
+[[ -f "$KERNEL_IMAGE" ]] || "$ROOT_DIR/scripts/build-kernel.sh"
 [[ -d "$MODULES_STAGING_DIR/lib/modules" ]] || "$ROOT_DIR/scripts/build-kernel.sh"
 
 if [[ -d "$ROOTFS_STAGING_DIR" ]]; then
@@ -276,7 +276,7 @@ configure_desktop_services
 
 mkdir -p "$ROOTFS_STAGING_DIR/lib" "$ROOTFS_STAGING_DIR/boot"
 rsync -a "$MODULES_STAGING_DIR/lib/" "$ROOTFS_STAGING_DIR/lib/"
-install -Dm644 "$OUT_DIR/bzImage" "$ROOTFS_STAGING_DIR/boot/vmlinuz-${KERNEL_VERSION}-forge"
+install -Dm644 "$KERNEL_IMAGE" "$ROOTFS_STAGING_DIR/boot/vmlinuz-${KERNEL_VERSION}-forge"
 
 find "$ROOTFS_STAGING_DIR" -printf '%P\n' | LC_ALL=C sort > "$OUT_DIR/rootfs.manifest"
 rm -f "$OUT_DIR/rootfs.cpio.gz"

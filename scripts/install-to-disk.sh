@@ -4,7 +4,6 @@ set -euo pipefail
 
 source "$(dirname "$0")/common.sh"
 
-IMAGE_PATH="$OUT_DIR/forgeos-${KERNEL_VERSION}.img"
 DEVICE=""
 AUTO_CONFIRM=0
 EXPAND_ROOT=1
@@ -345,4 +344,4 @@ repair_and_rescan_partitions
 print_summary
 
 msg "installation complete"
-msg "UEFI boots from EFI/BOOT/BOOTX64.EFI on the target disk"
+msg "UEFI boots from EFI/BOOT/$EFI_BOOT_NAME on the target disk"

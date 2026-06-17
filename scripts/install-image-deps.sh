@@ -15,8 +15,8 @@ image_packages=(
     e2fsprogs
     mtools
     grub-common
-    grub-efi-amd64-bin
-    ovmf
+    grub-efi-arm64-bin
+    qemu-efi-aarch64
 )
 
 required_commands=(
@@ -30,13 +30,13 @@ required_commands=(
     dd
     awk
     truncate
-    qemu-system-x86_64
+    qemu-system-aarch64
 )
 
 required_paths=(
-    /usr/lib/grub/x86_64-efi
-    /usr/share/OVMF/OVMF_CODE_4M.fd
-    /usr/share/OVMF/OVMF_VARS_4M.fd
+    /usr/lib/grub/arm64-efi
+    /usr/share/AAVMF/AAVMF_CODE.fd
+    /usr/share/AAVMF/AAVMF_VARS.fd
 )
 
 usage() {
@@ -55,7 +55,7 @@ Options:
 
 This script first checks the console rootfs/run dependencies through
 scripts/install-deps.sh, then installs the extra disk image and UEFI QEMU
-dependencies. It does not install desktop, GNOME, host installer, or Secure Boot
+dependencies. It does not install GNOME, host installer, or Secure Boot
 signing extras.
 EOF
 }
