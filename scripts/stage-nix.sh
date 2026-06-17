@@ -4,11 +4,11 @@ set -euo pipefail
 
 source "$(dirname "$0")/common.sh"
 
-require_cmd chmod find head install ln mkdir rsync sort tar
+require_cmd chmod find head install ln mkdir rsync sort
 ensure_dirs
 
-[[ "$ARCH" == "arm64" ]] || die "Nix rootfs staging currently supports ARCH=arm64 only"
-[[ "$NIX_SYSTEM" == "aarch64-linux" ]] || die "Nix rootfs staging currently supports NIX_SYSTEM=aarch64-linux only"
+[[ "$ARCH" == "arm64" ]] || die "Nix staging currently supports ARCH=arm64 only"
+[[ "$NIX_SYSTEM" == "aarch64-linux" ]] || die "Nix staging currently supports NIX_SYSTEM=aarch64-linux only"
 [[ -d "$ROOTFS_STAGING_DIR" ]] || die "missing rootfs staging tree: $ROOTFS_STAGING_DIR"
 
 if [[ ! -d "$NIX_SRC_DIR/store" || ! -f "$NIX_SRC_DIR/.reginfo" ]]; then
@@ -66,10 +66,6 @@ for tool in nix nix-build nix-channel nix-collect-garbage nix-copy-closure nix-d
         ln -sfn "$nix_store_path/bin/$tool" "$ROOTFS_STAGING_DIR/usr/bin/$tool"
     fi
 done
-
-if [[ -e "$ROOTFS_STAGING_DIR/usr/sbin/nologin" ]]; then
-    ln -sfn ../usr/sbin/nologin "$ROOTFS_STAGING_DIR/sbin/nologin"
-fi
 
 cat > "$ROOTFS_STAGING_DIR/etc/nix/nix.conf" <<'EOF'
 build-users-group = nixbld

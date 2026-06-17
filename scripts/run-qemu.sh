@@ -44,7 +44,7 @@ case "$MODE" in
             -serial mon:stdio \
             -kernel "$KERNEL_IMAGE" \
             -initrd "$OUT_DIR/rootfs.cpio.gz" \
-            -append "console=$SERIAL_CONSOLE rdinit=/sbin/init loglevel=4" \
+            -append "console=$SERIAL_CONSOLE rdinit=/init loglevel=4" \
             -device virtio-rng-pci
         ;;
     image)
@@ -95,63 +95,7 @@ case "$MODE" in
                 ;;
         esac
         ;;
-    image-gui)
-        UEFI_MODE=$(find_uefi_mode) || die "no usable UEFI firmware found"
-        [[ -f "$IMAGE_PATH" ]] || "$ROOT_DIR/scripts/build-image.sh"
-
-        case "$UEFI_MODE" in
-            bios:*)
-                FIRMWARE=${UEFI_MODE#bios:}
-                exec "$QEMU_SYSTEM" \
-                    -machine "$QEMU_MACHINE" \
-                    -m "$MEMORY_MB" \
-                    -smp "$SMP_CPUS" \
-                    -cpu "$QEMU_CPU" \
-                    -serial mon:stdio \
-                    -display "$QEMU_DISPLAY" \
-                    -boot order=c \
-                    -bios "$FIRMWARE" \
-                    -drive file="$IMAGE_PATH",format=raw,if=virtio \
-                    -device virtio-gpu-pci \
-                    -device qemu-xhci \
-                    -device usb-tablet \
-                    -device usb-kbd \
-                    -device virtio-rng-pci \
-                    -netdev user,id=net0 \
-                    -device virtio-net-pci,netdev=net0
-                ;;
-            pflash:*)
-                CODE_FD=${UEFI_MODE#pflash:}
-                CODE_FD=${CODE_FD%%:*}
-                VARS_FD=${UEFI_MODE##*:}
-                VARS_COPY=$(mktemp /tmp/forgeos-aavmf-vars.XXXXXX.fd)
-                cp "$VARS_FD" "$VARS_COPY"
-                "$QEMU_SYSTEM" \
-                    -machine "$QEMU_MACHINE" \
-                    -m "$MEMORY_MB" \
-                    -smp "$SMP_CPUS" \
-                    -cpu "$QEMU_CPU" \
-                    -serial mon:stdio \
-                    -display "$QEMU_DISPLAY" \
-                    -boot order=c \
-                    -drive if=pflash,format=raw,readonly=on,file="$CODE_FD" \
-                    -drive if=pflash,format=raw,file="$VARS_COPY" \
-                    -drive file="$IMAGE_PATH",format=raw,if=virtio \
-                    -device virtio-gpu-pci \
-                    -device qemu-xhci \
-                    -device usb-tablet \
-                    -device usb-kbd \
-                    -device virtio-rng-pci \
-                    -netdev user,id=net0 \
-                    -device virtio-net-pci,netdev=net0
-                rm -f "$VARS_COPY"
-                ;;
-            *)
-                die "unsupported UEFI mode: $UEFI_MODE"
-                ;;
-        esac
-        ;;
     *)
-        die "usage: $0 {direct|image|image-gui}"
+        die "usage: $0 {direct|image}"
         ;;
 esac

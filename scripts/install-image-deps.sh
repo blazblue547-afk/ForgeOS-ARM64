@@ -24,6 +24,7 @@ required_commands=(
     parted
     mkfs.vfat
     mkfs.ext4
+    debugfs
     mcopy
     mmd
     grub-mkstandalone
@@ -43,7 +44,7 @@ usage() {
     cat <<EOF
 Usage: scripts/install-image-deps.sh [options]
 
-Install Debian/Ubuntu host packages needed for:
+Install host packages needed for:
   make image
   make run-image
 
@@ -53,10 +54,9 @@ Options:
   --no-update   Skip apt-get update before installing.
   --help        Show this help.
 
-This script first checks the console rootfs/run dependencies through
+This script first checks the systemd/Nix rootfs/run dependencies through
 scripts/install-deps.sh, then installs the extra disk image and UEFI QEMU
-dependencies. It does not install GNOME, host installer, or Secure Boot
-signing extras.
+dependencies. It does not install host installer or Secure Boot signing extras.
 EOF
 }
 

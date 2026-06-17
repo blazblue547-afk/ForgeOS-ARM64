@@ -4,301 +4,398 @@ set -euo pipefail
 
 source "$(dirname "$0")/common.sh"
 
-require_cmd find openssl rsync cpio gzip grep sed date seq
+require_cmd find install make "$CC" rsync cpio gzip openssl date yes grep sed meson ninja gperf awk seq readlink ln mkdir
 ensure_dirs
 
-ARM64_BOOTSTRAP_TOOL=${ARM64_BOOTSTRAP_TOOL:-auto}
-ARM64_COMPONENTS=${ARM64_COMPONENTS:-main,contrib,non-free-firmware}
-ARM64_USER=${ARM64_USER:-forge}
-ARM64_USER_UID=${ARM64_USER_UID:-1000}
-ARM64_USER_PASSWORD=${ARM64_USER_PASSWORD:-forge}
-ARM64_PACKAGES=${ARM64_PACKAGES:-systemd-sysv dbus dbus-user-session sudo locales ca-certificates kmod iproute2 iputils-ping procps systemd-resolved systemd-timesyncd}
+ROOTFS_USER=${ROOTFS_USER:-forge}
+ROOTFS_USER_UID=${ROOTFS_USER_UID:-1000}
+ROOTFS_ROOT_PASSWORD=${ROOTFS_ROOT_PASSWORD:-forge}
+ROOTFS_USER_PASSWORD=${ROOTFS_USER_PASSWORD:-forge}
+ROOTFS_HOSTNAME=${ROOTFS_HOSTNAME:-forgeos-arm64}
+NIX_BUILD_USERS=${NIX_BUILD_USERS:-32}
 
-normalize_packages_csv() {
-    local package_csv
+SYSTEMD_CROSS_FILE=${SYSTEMD_CROSS_FILE:-"$BUILD_DIR/systemd-arm64.cross"}
+SYSTEMD_PKG_CONFIG_LIBDIR=${SYSTEMD_PKG_CONFIG_LIBDIR:-/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig:/usr/aarch64-linux-gnu/lib/pkgconfig}
+SYSTEMD_PKG_CONFIG_SYSROOT_DIR=${SYSTEMD_PKG_CONFIG_SYSROOT_DIR:-}
+SYSTEMD_RUNTIME_LIB_DIRS=${SYSTEMD_RUNTIME_LIB_DIRS:-/usr/aarch64-linux-gnu/lib:/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu}
+SYSTEMD_MESON_ARGS=${SYSTEMD_MESON_ARGS:-}
 
-    package_csv=${ARM64_PACKAGES//$'\n'/ }
-    package_csv=${package_csv//$'\t'/ }
-    package_csv=${package_csv// /,}
-    while [[ "$package_csv" == *",,"* ]]; do
-        package_csv=${package_csv//,,/,}
-    done
-    package_csv=${package_csv#,}
-    package_csv=${package_csv%,}
-    printf '%s\n' "$package_csv"
+build_busybox() {
+    [[ -d "$BUSYBOX_SRC_DIR" ]] || "$ROOT_DIR/scripts/fetch-sources.sh"
+
+    msg "configuring BusyBox ${BUSYBOX_VERSION} rescue utilities"
+    rm -rf "$BUSYBOX_BUILD_DIR" "$BUSYBOX_INSTALL_DIR"
+    mkdir -p "$BUSYBOX_BUILD_DIR" "$BUSYBOX_INSTALL_DIR"
+
+    make -C "$BUSYBOX_SRC_DIR" O="$BUSYBOX_BUILD_DIR" \
+        ARCH="$KERNEL_MAKE_ARCH" CROSS_COMPILE="$CROSS_COMPILE" defconfig
+    apply_kconfig_fragment "$BUSYBOX_BUILD_DIR/.config" "$ROOT_DIR/config/busybox.fragment"
+    if ! make -C "$BUSYBOX_SRC_DIR" O="$BUSYBOX_BUILD_DIR" \
+        ARCH="$KERNEL_MAKE_ARCH" CROSS_COMPILE="$CROSS_COMPILE" olddefconfig; then
+        yes "" | make -C "$BUSYBOX_SRC_DIR" O="$BUSYBOX_BUILD_DIR" \
+            ARCH="$KERNEL_MAKE_ARCH" CROSS_COMPILE="$CROSS_COMPILE" oldconfig
+    fi
+
+    msg "building static BusyBox ${BUSYBOX_VERSION}"
+    make -C "$BUSYBOX_SRC_DIR" O="$BUSYBOX_BUILD_DIR" \
+        ARCH="$KERNEL_MAKE_ARCH" CROSS_COMPILE="$CROSS_COMPILE" -j"$JOBS"
+    make -C "$BUSYBOX_SRC_DIR" O="$BUSYBOX_BUILD_DIR" \
+        ARCH="$KERNEL_MAKE_ARCH" CROSS_COMPILE="$CROSS_COMPILE" \
+        CONFIG_PREFIX="$BUSYBOX_INSTALL_DIR" install
 }
 
-choose_bootstrap_tool() {
-    case "$ARM64_BOOTSTRAP_TOOL" in
-        auto)
-            if command -v mmdebstrap >/dev/null 2>&1; then
-                printf 'mmdebstrap\n'
-            elif command -v debootstrap >/dev/null 2>&1; then
-                printf 'debootstrap\n'
-            else
-                die "install mmdebstrap, or install debootstrap and run this target as root"
-            fi
-            ;;
-        mmdebstrap|debootstrap)
-            command -v "$ARM64_BOOTSTRAP_TOOL" >/dev/null 2>&1 || die "missing required command: $ARM64_BOOTSTRAP_TOOL"
-            printf '%s\n' "$ARM64_BOOTSTRAP_TOOL"
-            ;;
-        *)
-            die "unsupported ARM64_BOOTSTRAP_TOOL=$ARM64_BOOTSTRAP_TOOL"
-            ;;
-    esac
-}
+write_systemd_cross_file() {
+    local ar_tool="${CROSS_COMPILE}ar"
+    local strip_tool="${CROSS_COMPILE}strip"
+    local pkg_config_tool="${PKG_CONFIG:-pkg-config}"
 
-cleanup_chroot_mounts() {
-    local mountpoint
+    command -v "$ar_tool" >/dev/null 2>&1 || ar_tool=ar
+    command -v "$strip_tool" >/dev/null 2>&1 || strip_tool=strip
 
-    for mountpoint in \
-        "$ROOTFS_STAGING_DIR/dev/pts" \
-        "$ROOTFS_STAGING_DIR/dev" \
-        "$ROOTFS_STAGING_DIR/proc" \
-        "$ROOTFS_STAGING_DIR/sys"; do
-        if mountpoint -q "$mountpoint"; then
-            umount -R "$mountpoint"
-        fi
-    done
-}
+    cat > "$SYSTEMD_CROSS_FILE" <<EOF
+[binaries]
+c = '$CC'
+ar = '$ar_tool'
+strip = '$strip_tool'
+pkgconfig = '$pkg_config_tool'
 
-write_apt_sources() {
-    cat > "$ROOTFS_STAGING_DIR/etc/apt/sources.list" <<EOF
-deb $GNOME_MIRROR $GNOME_SUITE ${ARM64_COMPONENTS//,/ }
-deb http://security.debian.org/debian-security ${GNOME_SUITE}-security ${ARM64_COMPONENTS//,/ }
-deb $GNOME_MIRROR ${GNOME_SUITE}-updates ${ARM64_COMPONENTS//,/ }
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+
+[properties]
+needs_exe_wrapper = true
 EOF
 }
 
-bootstrap_with_mmdebstrap() {
-    local package_csv
+meson_has_option() {
+    local option=$1
 
-    require_cmd mmdebstrap
-    package_csv=$(normalize_packages_csv)
-
-    msg "bootstrapping Debian $GNOME_SUITE ARM64 console rootfs with mmdebstrap"
-    DEBIAN_FRONTEND=noninteractive mmdebstrap \
-        --mode=auto \
-        --variant=apt \
-        --architectures="$DEBIAN_ARCH" \
-        --components="$ARM64_COMPONENTS" \
-        --include="$package_csv" \
-        "$GNOME_SUITE" \
-        "$ROOTFS_STAGING_DIR" \
-        "$GNOME_MIRROR"
-
-    write_apt_sources
+    grep -Eq "option\\(['\"]${option}['\"]" "$SYSTEMD_SRC_DIR/meson_options.txt" 2>/dev/null
 }
 
-bootstrap_with_debootstrap() {
-    require_cmd apt-get chroot debootstrap mount mountpoint umount
-    [[ "$EUID" -eq 0 ]] || die "debootstrap mode must run as root; install mmdebstrap for rootless builds"
+add_meson_option() {
+    local option=$1
+    local value=$2
 
-    msg "bootstrapping Debian $GNOME_SUITE ARM64 console rootfs with debootstrap"
-    debootstrap \
-        --arch="$DEBIAN_ARCH" \
-        --components="$ARM64_COMPONENTS" \
-        "$GNOME_SUITE" \
-        "$ROOTFS_STAGING_DIR" \
-        "$GNOME_MIRROR"
-
-    write_apt_sources
-
-    mount -t proc proc "$ROOTFS_STAGING_DIR/proc"
-    mount -t sysfs sysfs "$ROOTFS_STAGING_DIR/sys"
-    mount --rbind /dev "$ROOTFS_STAGING_DIR/dev"
-    mount --make-rslave "$ROOTFS_STAGING_DIR/dev"
-    trap cleanup_chroot_mounts EXIT
-
-    msg "installing ARM64 console package set"
-    chroot "$ROOTFS_STAGING_DIR" env DEBIAN_FRONTEND=noninteractive apt-get update
-    chroot "$ROOTFS_STAGING_DIR" env DEBIAN_FRONTEND=noninteractive apt-get install -y $ARM64_PACKAGES
-    chroot "$ROOTFS_STAGING_DIR" env DEBIAN_FRONTEND=noninteractive apt-get clean
-
-    cleanup_chroot_mounts
-    trap - EXIT
-}
-
-unit_path() {
-    local unit=$1
-
-    if [[ -e "$ROOTFS_STAGING_DIR/lib/systemd/system/$unit" ]]; then
-        printf '/lib/systemd/system/%s\n' "$unit"
-    else
-        printf '/usr/lib/systemd/system/%s\n' "$unit"
+    if meson_has_option "$option"; then
+        systemd_meson_args+=("-D${option}=${value}")
     fi
 }
 
-enable_unit() {
-    local unit=$1
-    local target=$2
-    local source
+build_systemd() {
+    local extra_args=()
+    local systemd_binary="$SYSTEMD_INSTALL_DIR/usr/lib/systemd/systemd"
 
-    source=$(unit_path "$unit")
-    if [[ -e "$ROOTFS_STAGING_DIR$source" ]]; then
-        mkdir -p "$ROOTFS_STAGING_DIR/etc/systemd/system/$target.wants"
-        ln -sfn "$source" "$ROOTFS_STAGING_DIR/etc/systemd/system/$target.wants/$unit"
-    fi
-}
-
-ensure_group() {
-    local group=$1
-    local gid=$2
-    local group_file="$ROOTFS_STAGING_DIR/etc/group"
-
-    grep -q "^${group}:" "$group_file" || printf '%s:x:%s:\n' "$group" "$gid" >> "$group_file"
-}
-
-add_group_member() {
-    local group=$1
-    local member=$2
-    local group_file="$ROOTFS_STAGING_DIR/etc/group"
-    local line
-    local name
-    local password
-    local gid
-    local members
-
-    line=$(grep "^${group}:" "$group_file" || true)
-    [[ -n "$line" ]] || return 0
-
-    IFS=: read -r name password gid members <<< "$line"
-    case ",$members," in
-        *",$member,"*) return 0 ;;
-    esac
-    members=${members:+$members,}$member
-    sed -i "s|^${group}:.*|${name}:${password}:${gid}:${members}|" "$group_file"
-}
-
-ensure_shadow_entry() {
-    local user=$1
-    local shadow_file="$ROOTFS_STAGING_DIR/etc/shadow"
-    local today
-
-    today=$(($(date +%s) / 86400))
-    if ! grep -q "^${user}:" "$shadow_file"; then
-        printf '%s:!:%s:0:99999:7:::\n' "$user" "$today" >> "$shadow_file"
-    fi
-}
-
-ensure_gshadow_group() {
-    local group=$1
-    local members=$2
-    local gshadow_file="$ROOTFS_STAGING_DIR/etc/gshadow"
-
-    [[ -f "$gshadow_file" ]] || return 0
-    if grep -q "^${group}:" "$gshadow_file"; then
-        sed -i "s|^${group}:.*|${group}:*::${members}|" "$gshadow_file"
-    else
-        printf '%s:*::%s\n' "$group" "$members" >> "$gshadow_file"
-    fi
-}
-
-configure_user() {
-    local passwd_file="$ROOTFS_STAGING_DIR/etc/passwd"
-    local shadow_file="$ROOTFS_STAGING_DIR/etc/shadow"
-    local password_hash
-    local today
-    local home_dir="$ROOTFS_STAGING_DIR/home/$ARM64_USER"
-
-    ensure_group "$ARM64_USER" "$ARM64_USER_UID"
-
-    if ! grep -q "^${ARM64_USER}:" "$passwd_file"; then
-        printf '%s:x:%s:%s:ForgeOS ARM64 User:/home/%s:/bin/bash\n' \
-            "$ARM64_USER" "$ARM64_USER_UID" "$ARM64_USER_UID" "$ARM64_USER" >> "$passwd_file"
+    if [[ -x "$systemd_binary" ]]; then
+        msg "using cached systemd install tree"
+        return
     fi
 
-    password_hash=$(openssl passwd -6 -salt "$ARM64_USER" "$ARM64_USER_PASSWORD")
-    today=$(($(date +%s) / 86400))
-    if grep -q "^${ARM64_USER}:" "$shadow_file"; then
-        sed -i "s|^${ARM64_USER}:.*|${ARM64_USER}:${password_hash}:${today}:0:99999:7:::|" "$shadow_file"
-    else
-        printf '%s:%s:%s:0:99999:7:::\n' "$ARM64_USER" "$password_hash" "$today" >> "$shadow_file"
+    [[ -d "$SYSTEMD_SRC_DIR" ]] || "$ROOT_DIR/scripts/fetch-sources.sh"
+
+    msg "configuring systemd ${SYSTEMD_VERSION}"
+    rm -rf "$SYSTEMD_BUILD_DIR" "$SYSTEMD_INSTALL_DIR"
+    mkdir -p "$SYSTEMD_BUILD_DIR" "$SYSTEMD_INSTALL_DIR"
+    write_systemd_cross_file
+
+    systemd_meson_args=(
+        setup "$SYSTEMD_BUILD_DIR" "$SYSTEMD_SRC_DIR"
+        --cross-file "$SYSTEMD_CROSS_FILE"
+        --prefix=/usr
+        --sysconfdir=/etc
+        --localstatedir=/var
+        --libdir=lib
+    )
+
+    add_meson_option mode release
+    add_meson_option man false
+    add_meson_option html false
+    add_meson_option tests false
+    add_meson_option install-tests false
+    add_meson_option translations false
+    add_meson_option firstboot false
+    add_meson_option homed false
+    add_meson_option logind false
+    add_meson_option machined false
+    add_meson_option portabled false
+    add_meson_option oomd false
+    add_meson_option repart false
+    add_meson_option sysupdate false
+    add_meson_option userdb false
+    add_meson_option networkd true
+    add_meson_option resolved true
+    add_meson_option timesyncd true
+    add_meson_option tmpfiles true
+    add_meson_option sysusers true
+    add_meson_option randomseed true
+
+    if [[ -n "$SYSTEMD_MESON_ARGS" ]]; then
+        # shellcheck disable=SC2206
+        extra_args=($SYSTEMD_MESON_ARGS)
+        systemd_meson_args+=("${extra_args[@]}")
     fi
 
-    for group in sudo adm cdrom dip plugdev users video audio netdev; do
-        add_group_member "$group" "$ARM64_USER"
+    PKG_CONFIG_LIBDIR="$SYSTEMD_PKG_CONFIG_LIBDIR" \
+    PKG_CONFIG_SYSROOT_DIR="$SYSTEMD_PKG_CONFIG_SYSROOT_DIR" \
+        meson "${systemd_meson_args[@]}"
+
+    msg "building systemd ${SYSTEMD_VERSION}"
+    ninja -C "$SYSTEMD_BUILD_DIR" -j"$JOBS"
+    DESTDIR="$SYSTEMD_INSTALL_DIR" ninja -C "$SYSTEMD_BUILD_DIR" install
+
+    [[ -x "$systemd_binary" ]] || die "systemd install did not produce $systemd_binary"
+}
+
+runtime_library_paths() {
+    local path
+
+    printf '%s\n' "$ROOTFS_STAGING_DIR/usr/lib"
+    printf '%s\n' "$ROOTFS_STAGING_DIR/usr/lib/systemd"
+    printf '%s\n' "$ROOTFS_STAGING_DIR/usr/lib/aarch64-linux-gnu"
+    printf '%s\n' "$ROOTFS_STAGING_DIR/lib"
+    printf '%s\n' "$ROOTFS_STAGING_DIR/lib/aarch64-linux-gnu"
+    IFS=: read -ra paths <<< "$SYSTEMD_RUNTIME_LIB_DIRS"
+    for path in "${paths[@]}"; do
+        [[ -n "$path" ]] && printf '%s\n' "$path"
     done
-
-    mkdir -p "$home_dir"
-    chmod 0700 "$home_dir"
-    if [[ "$EUID" -eq 0 ]]; then
-        chown -R "$ARM64_USER_UID:$ARM64_USER_UID" "$home_dir"
-    fi
-
-    mkdir -p "$ROOTFS_STAGING_DIR/etc/sudoers.d"
-    printf '%s ALL=(ALL:ALL) ALL\n' "$ARM64_USER" > "$ROOTFS_STAGING_DIR/etc/sudoers.d/forgeos"
-    chmod 0440 "$ROOTFS_STAGING_DIR/etc/sudoers.d/forgeos"
 }
 
-configure_nix_build_users() {
-    local passwd_file="$ROOTFS_STAGING_DIR/etc/passwd"
-    local group_file="$ROOTFS_STAGING_DIR/etc/group"
+find_runtime_library() {
+    local name=$1
+    local dir
+
+    while IFS= read -r dir; do
+        [[ -f "$dir/$name" ]] || continue
+        printf '%s\n' "$dir/$name"
+        return 0
+    done < <(runtime_library_paths)
+
+    return 1
+}
+
+copy_runtime_library() {
+    local source=$1
+    local name=${source##*/}
+
+    mkdir -p "$ROOTFS_STAGING_DIR/usr/lib/aarch64-linux-gnu" "$ROOTFS_STAGING_DIR/lib/aarch64-linux-gnu"
+    install -m 0644 "$source" "$ROOTFS_STAGING_DIR/usr/lib/aarch64-linux-gnu/$name"
+    ln -sfn "../../usr/lib/aarch64-linux-gnu/$name" "$ROOTFS_STAGING_DIR/lib/aarch64-linux-gnu/$name"
+}
+
+copy_dynamic_interpreter() {
+    local readelf_tool=$1
+    local binary=$2
+    local interpreter
+    local name
+    local found
+
+    interpreter=$("$readelf_tool" -l "$binary" 2>/dev/null | awk -F': ' '/Requesting program interpreter/ { gsub(/]/, "", $2); print $2; exit }')
+    [[ -n "$interpreter" ]] || return 0
+
+    name=${interpreter##*/}
+    if [[ -f "$ROOTFS_STAGING_DIR$interpreter" ]]; then
+        return 0
+    fi
+
+    found=$(find_runtime_library "$name" || true)
+    [[ -n "$found" ]] || die "could not locate dynamic interpreter $name; set SYSTEMD_RUNTIME_LIB_DIRS"
+
+    install -Dm755 "$found" "$ROOTFS_STAGING_DIR$interpreter"
+}
+
+copy_systemd_runtime_libraries() {
+    local readelf_tool="${READELF:-${CROSS_COMPILE}readelf}"
+    local item
+    local needed
+    local lib
+    local queue=()
+    local next=()
+    local seen_key
+    declare -A seen=()
+
+    command -v "$readelf_tool" >/dev/null 2>&1 || die "missing required command: $readelf_tool"
+
+    while IFS= read -r item; do
+        queue+=("$item")
+    done < <(
+        find "$ROOTFS_STAGING_DIR/usr/lib/systemd" "$ROOTFS_STAGING_DIR/usr/bin" \
+            -type f -perm /111 -print 2>/dev/null
+    )
+
+    while [[ "${#queue[@]}" -gt 0 ]]; do
+        next=()
+        for item in "${queue[@]}"; do
+            [[ -f "$item" ]] || continue
+            seen_key=$(readlink -f "$item")
+            [[ -n "${seen[$seen_key]:-}" ]] && continue
+            seen[$seen_key]=1
+
+            copy_dynamic_interpreter "$readelf_tool" "$item"
+
+            while IFS= read -r needed; do
+                [[ -n "$needed" ]] || continue
+                lib=$(find_runtime_library "$needed" || true)
+                [[ -n "$lib" ]] || die "could not locate runtime library $needed; set SYSTEMD_RUNTIME_LIB_DIRS"
+                copy_runtime_library "$lib"
+                next+=("$lib")
+            done < <("$readelf_tool" -d "$item" 2>/dev/null | awk -F'[][]' '/NEEDED/ { print $2 }')
+        done
+        queue=("${next[@]}")
+    done
+}
+
+write_identity_files() {
+    local today
+    local root_hash
+    local user_hash
     local user
     local uid
     local members=
+    local index
 
-    ensure_group nixbld 30000
+    today=$(($(date +%s) / 86400))
+    root_hash=$(openssl passwd -6 -salt root "$ROOTFS_ROOT_PASSWORD")
+    user_hash=$(openssl passwd -6 -salt "$ROOTFS_USER" "$ROOTFS_USER_PASSWORD")
 
-    for index in $(seq 1 32); do
+    cat > "$ROOTFS_STAGING_DIR/etc/passwd" <<EOF
+root:x:0:0:root:/root:/bin/sh
+systemd-journal:x:190:190:systemd Journal:/var/log/journal:/bin/false
+systemd-network:x:192:192:systemd Network Management:/:/bin/false
+systemd-resolve:x:193:193:systemd Resolver:/:/bin/false
+systemd-timesync:x:194:194:systemd Time Synchronization:/:/bin/false
+$ROOTFS_USER:x:$ROOTFS_USER_UID:$ROOTFS_USER_UID:ForgeOS User:/home/$ROOTFS_USER:/bin/sh
+nobody:x:65534:65534:nobody:/var/empty:/bin/false
+EOF
+
+    cat > "$ROOTFS_STAGING_DIR/etc/group" <<EOF
+root:x:0:
+tty:x:5:
+disk:x:6:
+kmem:x:9:
+audio:x:29:$ROOTFS_USER
+video:x:44:$ROOTFS_USER
+utmp:x:43:
+users:x:100:$ROOTFS_USER
+input:x:104:$ROOTFS_USER
+netdev:x:108:$ROOTFS_USER
+systemd-journal:x:190:
+systemd-network:x:192:
+systemd-resolve:x:193:
+systemd-timesync:x:194:
+$ROOTFS_USER:x:$ROOTFS_USER_UID:
+nobody:x:65534:
+EOF
+
+    cat > "$ROOTFS_STAGING_DIR/etc/shadow" <<EOF
+root:$root_hash:$today:0:99999:7:::
+systemd-journal:!:$today:0:99999:7:::
+systemd-network:!:$today:0:99999:7:::
+systemd-resolve:!:$today:0:99999:7:::
+systemd-timesync:!:$today:0:99999:7:::
+$ROOTFS_USER:$user_hash:$today:0:99999:7:::
+nobody:!:$today:0:99999:7:::
+EOF
+
+    cat > "$ROOTFS_STAGING_DIR/etc/gshadow" <<EOF
+root:*::
+tty:*::
+disk:*::
+kmem:*::
+audio:*::$ROOTFS_USER
+video:*::$ROOTFS_USER
+utmp:*::
+users:*::$ROOTFS_USER
+input:*::$ROOTFS_USER
+netdev:*::$ROOTFS_USER
+systemd-journal:*::
+systemd-network:*::
+systemd-resolve:*::
+systemd-timesync:*::
+$ROOTFS_USER:*::
+nobody:*::
+EOF
+
+    for index in $(seq 1 "$NIX_BUILD_USERS"); do
         user="nixbld$index"
         uid=$((30000 + index))
         members=${members:+$members,}$user
-        if ! grep -q "^${user}:" "$passwd_file"; then
-            printf '%s:x:%s:30000:Nix build user %s:/var/empty:/sbin/nologin\n' \
-                "$user" "$uid" "$index" >> "$passwd_file"
-        fi
-        ensure_shadow_entry "$user"
+        printf '%s:x:%s:30000:Nix build user %s:/var/empty:/bin/false\n' "$user" "$uid" "$index" >> "$ROOTFS_STAGING_DIR/etc/passwd"
+        printf '%s:!:%s:0:99999:7:::\n' "$user" "$today" >> "$ROOTFS_STAGING_DIR/etc/shadow"
     done
+    printf 'nixbld:x:30000:%s\n' "$members" >> "$ROOTFS_STAGING_DIR/etc/group"
+    printf 'nixbld:*::%s\n' "$members" >> "$ROOTFS_STAGING_DIR/etc/gshadow"
 
-    sed -i "s|^nixbld:.*|nixbld:x:30000:${members}|" "$group_file"
-    ensure_gshadow_group nixbld "$members"
-}
+    chmod 0644 "$ROOTFS_STAGING_DIR/etc/passwd" "$ROOTFS_STAGING_DIR/etc/group"
+    chmod 0600 "$ROOTFS_STAGING_DIR/etc/shadow" "$ROOTFS_STAGING_DIR/etc/gshadow"
 
-configure_identity() {
-    mkdir -p "$ROOTFS_STAGING_DIR/etc/default"
-    printf 'forgeos-arm64\n' > "$ROOTFS_STAGING_DIR/etc/hostname"
+    printf '%s\n' "$ROOTFS_HOSTNAME" > "$ROOTFS_STAGING_DIR/etc/hostname"
     cat > "$ROOTFS_STAGING_DIR/etc/os-release" <<EOF
 NAME=ForgeOS ARM64
 ID=forgeos-arm64
-ID_LIKE=debian
-PRETTY_NAME="ForgeOS ARM64 ($GNOME_SUITE userland)"
-VERSION_CODENAME=$GNOME_SUITE
+PRETTY_NAME="ForgeOS ARM64 systemd + Nix"
+VERSION="${KERNEL_VERSION}"
+BUILD_ID="systemd-${SYSTEMD_VERSION}-nix-${NIX_VERSION}"
 EOF
-    printf 'LANG=en_US.UTF-8\n' > "$ROOTFS_STAGING_DIR/etc/default/locale"
-    rm -f "$ROOTFS_STAGING_DIR/etc/machine-id"
+    cat > "$ROOTFS_STAGING_DIR/etc/issue" <<'EOF'
+ForgeOS ARM64 systemd + Nix \r on \m
+
+EOF
+    cat > "$ROOTFS_STAGING_DIR/etc/profile" <<'EOF'
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+for profile in /etc/profile.d/*.sh; do
+    [ -r "$profile" ] && . "$profile"
+done
+unset profile
+export PS1='\u@\h:\w\$ '
+umask 022
+EOF
+    cat > "$ROOTFS_STAGING_DIR/etc/shells" <<'EOF'
+/bin/sh
+/bin/ash
+EOF
+    cat > "$ROOTFS_STAGING_DIR/etc/securetty" <<'EOF'
+console
+tty1
+ttyAMA0
+EOF
+    cat > "$ROOTFS_STAGING_DIR/etc/nsswitch.conf" <<'EOF'
+passwd: files
+group: files
+shadow: files
+hosts: files dns
+networks: files
+protocols: files
+services: files
+EOF
+    cat > "$ROOTFS_STAGING_DIR/etc/hosts" <<EOF
+127.0.0.1 localhost
+127.0.1.1 $ROOTFS_HOSTNAME
+::1 localhost ip6-localhost ip6-loopback
+EOF
+    printf 'LANG=C.UTF-8\n' > "$ROOTFS_STAGING_DIR/etc/locale.conf"
     : > "$ROOTFS_STAGING_DIR/etc/machine-id"
+    printf 'ForgeOS rootfs: Linux %s + systemd %s + Nix %s\n' \
+        "$KERNEL_VERSION" "$SYSTEMD_VERSION" "$NIX_VERSION" > "$ROOTFS_STAGING_DIR/etc/forgeos-systemd-nix"
 }
 
-configure_console_services() {
-    local multi_user_target
-    local getty_service
-    local serial_getty_service
+write_fstab() {
+    cat > "$ROOTFS_STAGING_DIR/etc/fstab" <<'EOF'
+proc     /proc proc     defaults        0 0
+sysfs    /sys  sysfs    defaults        0 0
+devtmpfs /dev  devtmpfs mode=0755,nosuid 0 0
+tmpfs    /run  tmpfs    mode=0755,nosuid,nodev 0 0
+tmpfs    /tmp  tmpfs    mode=1777,nosuid,nodev 0 0
+EOF
+}
 
-    multi_user_target=$(unit_path multi-user.target)
-    getty_service=$(unit_path getty@.service)
-    serial_getty_service=$(unit_path serial-getty@.service)
-
+write_systemd_units() {
     mkdir -p \
         "$ROOTFS_STAGING_DIR/etc/systemd/network" \
         "$ROOTFS_STAGING_DIR/etc/systemd/system" \
-        "$ROOTFS_STAGING_DIR/etc/systemd/system/getty.target.wants" \
-        "$ROOTFS_STAGING_DIR/etc/systemd/system/multi-user.target.wants" \
-        "$ROOTFS_STAGING_DIR/etc/systemd/system/sockets.target.wants" \
-        "$ROOTFS_STAGING_DIR/etc/systemd/system/sysinit.target.wants"
-
-    ln -sfn "$multi_user_target" "$ROOTFS_STAGING_DIR/etc/systemd/system/default.target"
-    ln -sfn "$getty_service" "$ROOTFS_STAGING_DIR/etc/systemd/system/getty.target.wants/getty@tty1.service"
-    ln -sfn "$serial_getty_service" "$ROOTFS_STAGING_DIR/etc/systemd/system/getty.target.wants/serial-getty@ttyAMA0.service"
-
-    enable_unit dbus.service multi-user.target
-    enable_unit dbus.socket sockets.target
-    enable_unit systemd-networkd.service multi-user.target
-    enable_unit systemd-networkd.socket sockets.target
-    enable_unit systemd-resolved.service sysinit.target
-    enable_unit systemd-resolved-varlink.socket sockets.target
-    enable_unit systemd-timesyncd.service sysinit.target
+        "$ROOTFS_STAGING_DIR/usr/lib/tmpfiles.d"
 
     cat > "$ROOTFS_STAGING_DIR/etc/systemd/network/20-dhcp.network" <<'EOF'
 [Match]
@@ -312,61 +409,201 @@ EOF
     rm -f "$ROOTFS_STAGING_DIR/etc/resolv.conf"
     ln -s ../run/systemd/resolve/resolv.conf "$ROOTFS_STAGING_DIR/etc/resolv.conf"
 
-    if [[ -f "$OVERLAY_DIR/etc/systemd/system/forgeos-home-ownership.service" ]]; then
-        install -Dm644 \
-            "$OVERLAY_DIR/etc/systemd/system/forgeos-home-ownership.service" \
-            "$ROOTFS_STAGING_DIR/etc/systemd/system/forgeos-home-ownership.service"
-        ln -sfn /etc/systemd/system/forgeos-home-ownership.service \
-            "$ROOTFS_STAGING_DIR/etc/systemd/system/multi-user.target.wants/forgeos-home-ownership.service"
+    cat > "$ROOTFS_STAGING_DIR/etc/systemd/system/forgeos-getty@.service" <<'EOF'
+[Unit]
+Description=ForgeOS console login on %I
+After=systemd-user-sessions.service
+Before=getty.target
+IgnoreOnIsolate=yes
+ConditionPathExists=/dev/%I
+
+[Service]
+ExecStart=-/sbin/getty 38400 %I linux
+Restart=always
+RestartSec=0
+Type=idle
+TTYPath=/dev/%I
+TTYReset=yes
+TTYVHangup=yes
+KillMode=process
+
+[Install]
+WantedBy=getty.target
+EOF
+
+    cat > "$ROOTFS_STAGING_DIR/etc/systemd/system/forgeos-serial-getty@.service" <<'EOF'
+[Unit]
+Description=ForgeOS serial login on %I
+After=systemd-user-sessions.service
+Before=getty.target
+IgnoreOnIsolate=yes
+ConditionPathExists=/dev/%I
+
+[Service]
+ExecStart=-/sbin/getty -L 115200 %I vt100
+Restart=always
+RestartSec=0
+Type=idle
+TTYPath=/dev/%I
+TTYReset=yes
+TTYVHangup=yes
+KillMode=process
+
+[Install]
+WantedBy=getty.target
+EOF
+
+    cat > "$ROOTFS_STAGING_DIR/etc/systemd/system/forgeos-console-banner.service" <<'EOF'
+[Unit]
+Description=Print ForgeOS console banner
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/sbin/forgeos-console-banner
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat > "$ROOTFS_STAGING_DIR/etc/systemd/system/forgeos-bootdiag.service" <<'EOF'
+[Unit]
+Description=Record ForgeOS boot diagnostics
+DefaultDependencies=no
+After=local-fs.target systemd-udev-settle.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/sbin/forgeos-bootdiag userspace-start
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat > "$ROOTFS_STAGING_DIR/usr/lib/tmpfiles.d/forgeos.conf" <<'EOF'
+d /run/lock 0755 root root - -
+d /var/log/journal 2755 root systemd-journal - -
+d /var/lib/systemd 0755 root root - -
+d /var/lib/systemd/timesync 0755 systemd-timesync systemd-timesync - -
+d /var/empty 0755 root root - -
+EOF
+}
+
+unit_path() {
+    local unit=$1
+    local template=
+
+    if [[ "$unit" == *@*.service && "$unit" != *@.service ]]; then
+        template="${unit%@*}@.service"
+    fi
+
+    if [[ -e "$ROOTFS_STAGING_DIR/usr/lib/systemd/system/$unit" ]]; then
+        printf '/usr/lib/systemd/system/%s\n' "$unit"
+    elif [[ -e "$ROOTFS_STAGING_DIR/lib/systemd/system/$unit" ]]; then
+        printf '/lib/systemd/system/%s\n' "$unit"
+    elif [[ -e "$ROOTFS_STAGING_DIR/etc/systemd/system/$unit" ]]; then
+        printf '/etc/systemd/system/%s\n' "$unit"
+    elif [[ -n "$template" && -e "$ROOTFS_STAGING_DIR/usr/lib/systemd/system/$template" ]]; then
+        printf '/usr/lib/systemd/system/%s\n' "$template"
+    elif [[ -n "$template" && -e "$ROOTFS_STAGING_DIR/lib/systemd/system/$template" ]]; then
+        printf '/lib/systemd/system/%s\n' "$template"
+    elif [[ -n "$template" && -e "$ROOTFS_STAGING_DIR/etc/systemd/system/$template" ]]; then
+        printf '/etc/systemd/system/%s\n' "$template"
+    else
+        return 1
     fi
 }
 
-enable_nix_services() {
-    ln -sfn /etc/systemd/system/forgeos-nix-bootstrap.service \
-        "$ROOTFS_STAGING_DIR/etc/systemd/system/sysinit.target.wants/forgeos-nix-bootstrap.service"
-    ln -sfn /etc/systemd/system/nix-daemon.service \
-        "$ROOTFS_STAGING_DIR/etc/systemd/system/multi-user.target.wants/nix-daemon.service"
-    ln -sfn /etc/systemd/system/nix-daemon.socket \
-        "$ROOTFS_STAGING_DIR/etc/systemd/system/sockets.target.wants/nix-daemon.socket"
+enable_unit() {
+    local unit=$1
+    local target=$2
+    local source
+
+    source=$(unit_path "$unit") || return 0
+    mkdir -p "$ROOTFS_STAGING_DIR/etc/systemd/system/$target.wants"
+    ln -sfn "$source" "$ROOTFS_STAGING_DIR/etc/systemd/system/$target.wants/$unit"
 }
 
-msg "assembling ARM64 root filesystem"
-BOOTSTRAP_TOOL=$(choose_bootstrap_tool)
+configure_systemd_boot() {
+    local multi_user_target
+    local systemd_binary=/usr/lib/systemd/systemd
 
-[[ "$ARCH" == "arm64" ]] || die "ARM64 rootfs requires ARCH=arm64"
-[[ -f "$KERNEL_IMAGE" ]] || "$ROOT_DIR/scripts/build-kernel.sh"
-[[ -d "$MODULES_STAGING_DIR/lib/modules" ]] || "$ROOT_DIR/scripts/build-kernel.sh"
+    [[ -x "$ROOTFS_STAGING_DIR$systemd_binary" ]] || die "missing systemd binary at $systemd_binary"
+    ln -sfn ../usr/lib/systemd/systemd "$ROOTFS_STAGING_DIR/sbin/init"
 
-if [[ -d "$ROOTFS_STAGING_DIR" ]]; then
-    chmod -R u+w "$ROOTFS_STAGING_DIR" 2>/dev/null || true
-    rm -rf "$ROOTFS_STAGING_DIR" || die "could not remove $ROOTFS_STAGING_DIR; rerun with sufficient permissions"
-fi
-mkdir -p "$ROOTFS_STAGING_DIR"
+    multi_user_target=$(unit_path multi-user.target) || die "systemd did not install multi-user.target"
+    ln -sfn "$multi_user_target" "$ROOTFS_STAGING_DIR/etc/systemd/system/default.target"
 
-case "$BOOTSTRAP_TOOL" in
-    mmdebstrap)
-        bootstrap_with_mmdebstrap
-        ;;
-    debootstrap)
-        bootstrap_with_debootstrap
-        ;;
-esac
+    enable_unit forgeos-getty@tty1.service getty.target
+    enable_unit forgeos-serial-getty@ttyAMA0.service getty.target
+    enable_unit forgeos-console-banner.service multi-user.target
+    enable_unit forgeos-bootdiag.service multi-user.target
 
-msg "configuring ForgeOS ARM64 defaults"
-configure_identity
-configure_user
-configure_nix_build_users
-configure_console_services
-"$ROOT_DIR/scripts/stage-nix.sh"
-enable_nix_services
+    enable_unit systemd-journald.socket sockets.target
+    enable_unit systemd-journald-dev-log.socket sockets.target
+    enable_unit systemd-udevd-control.socket sockets.target
+    enable_unit systemd-udevd-kernel.socket sockets.target
+    enable_unit systemd-udevd.service sysinit.target
+    enable_unit systemd-networkd.service multi-user.target
+    enable_unit systemd-networkd.socket sockets.target
+    enable_unit systemd-resolved.service sysinit.target
+    enable_unit systemd-resolved-varlink.socket sockets.target
+    enable_unit systemd-timesyncd.service sysinit.target
 
-mkdir -p "$ROOTFS_STAGING_DIR/lib" "$ROOTFS_STAGING_DIR/boot"
-rsync -a "$MODULES_STAGING_DIR/lib/" "$ROOTFS_STAGING_DIR/lib/"
-install -Dm644 "$KERNEL_IMAGE" "$ROOTFS_STAGING_DIR/boot/vmlinuz-${KERNEL_VERSION}-forge"
+    enable_unit forgeos-nix-bootstrap.service sysinit.target
+    enable_unit nix-daemon.service multi-user.target
+    enable_unit nix-daemon.socket sockets.target
+}
 
-chmod 700 "$ROOTFS_STAGING_DIR/root" "$ROOTFS_STAGING_DIR/home/$ARM64_USER" 2>/dev/null || true
-[[ ! -f "$ROOTFS_STAGING_DIR/etc/shadow" ]] || chmod 600 "$ROOTFS_STAGING_DIR/etc/shadow"
-[[ ! -f "$ROOTFS_STAGING_DIR/etc/gshadow" ]] || chmod 600 "$ROOTFS_STAGING_DIR/etc/gshadow"
+install_forgeos_helpers() {
+    install -Dm755 "$OVERLAY_DIR/init" "$ROOTFS_STAGING_DIR/init"
+    install -Dm755 "$OVERLAY_DIR/sbin/forgeos-switch-root" "$ROOTFS_STAGING_DIR/sbin/forgeos-switch-root"
+    install -Dm755 "$OVERLAY_DIR/sbin/forgeos-bootdiag" "$ROOTFS_STAGING_DIR/sbin/forgeos-bootdiag"
+    install -Dm755 "$OVERLAY_DIR/sbin/forgeos-console-banner" "$ROOTFS_STAGING_DIR/sbin/forgeos-console-banner"
+    install -Dm755 "$OVERLAY_DIR/usr/share/udhcpc/default.script" \
+        "$ROOTFS_STAGING_DIR/usr/share/udhcpc/default.script"
+}
+
+assemble_rootfs() {
+    msg "assembling systemd + Nix ARM64 root filesystem"
+
+    [[ "$ARCH" == "arm64" ]] || die "ARM64 rootfs requires ARCH=arm64"
+    [[ -f "$KERNEL_IMAGE" ]] || "$ROOT_DIR/scripts/build-kernel.sh"
+    [[ -d "$MODULES_STAGING_DIR/lib/modules" ]] || "$ROOT_DIR/scripts/build-kernel.sh"
+
+    if [[ -d "$ROOTFS_STAGING_DIR" ]]; then
+        chmod -R u+w "$ROOTFS_STAGING_DIR" 2>/dev/null || true
+        rm -rf "$ROOTFS_STAGING_DIR" || die "could not remove $ROOTFS_STAGING_DIR; rerun with sufficient permissions"
+    fi
+
+    mkdir -p "$ROOTFS_STAGING_DIR"
+    rsync -a "$BUSYBOX_INSTALL_DIR/" "$ROOTFS_STAGING_DIR/"
+    rsync -a "$SYSTEMD_INSTALL_DIR/" "$ROOTFS_STAGING_DIR/"
+
+    mkdir -p \
+        "$ROOTFS_STAGING_DIR"/{boot,dev,etc/profile.d,home,lib,mnt,media,proc,root,run,sbin,sys,tmp,usr/bin,usr/sbin,var} \
+        "$ROOTFS_STAGING_DIR/home/$ROOTFS_USER" \
+        "$ROOTFS_STAGING_DIR/var"/{empty,lib/systemd,log/journal,run,tmp}
+
+    copy_systemd_runtime_libraries
+    write_identity_files
+    write_fstab
+    write_systemd_units
+    install_forgeos_helpers
+    "$ROOT_DIR/scripts/stage-nix.sh"
+    configure_systemd_boot
+
+    rsync -a "$MODULES_STAGING_DIR/lib/" "$ROOTFS_STAGING_DIR/lib/"
+    install -Dm644 "$KERNEL_IMAGE" "$ROOTFS_STAGING_DIR/boot/vmlinuz-${KERNEL_VERSION}-forge"
+
+    chmod 0700 "$ROOTFS_STAGING_DIR/root" "$ROOTFS_STAGING_DIR/home/$ROOTFS_USER"
+    chmod 1777 "$ROOTFS_STAGING_DIR/tmp" "$ROOTFS_STAGING_DIR/var/tmp"
+}
+
+build_busybox
+build_systemd
+assemble_rootfs
 
 find "$ROOTFS_STAGING_DIR" -printf '%P\n' | LC_ALL=C sort > "$OUT_DIR/rootfs.manifest"
 (
@@ -374,5 +611,5 @@ find "$ROOTFS_STAGING_DIR" -printf '%P\n' | LC_ALL=C sort > "$OUT_DIR/rootfs.man
     find . -print0 | cpio --null -ov --format=newc --owner 0:0 2>/dev/null | gzip -9 > "$OUT_DIR/rootfs.cpio.gz"
 )
 
-msg "ARM64 rootfs tree: $ROOTFS_STAGING_DIR"
+msg "systemd + Nix ARM64 rootfs tree: $ROOTFS_STAGING_DIR"
 msg "initramfs: $OUT_DIR/rootfs.cpio.gz"

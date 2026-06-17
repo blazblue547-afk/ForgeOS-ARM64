@@ -4,24 +4,20 @@ set -euo pipefail
 
 source "$(dirname "$0")/common.sh"
 
-require_cmd qemu-img parted mkfs.vfat mkfs.ext4 mcopy mmd dd awk truncate
+require_cmd qemu-img parted mkfs.vfat mkfs.ext4 debugfs mcopy mmd dd awk truncate
 ensure_dirs
+
+ROOTFS_USER=${ROOTFS_USER:-forge}
+ROOTFS_USER_UID=${ROOTFS_USER_UID:-1000}
 
 normal_rootfs_matches() {
     [[ -d "$ROOTFS_STAGING_DIR" ]] || return 1
-    [[ -f "$ROOTFS_STAGING_DIR/etc/forgeos-nix" ]] || return 1
-    [[ ! -f "$ROOTFS_STAGING_DIR/etc/forgeos-desktop" ]] || return 1
-    [[ ! -f "$ROOTFS_STAGING_DIR/etc/forgeos-doom-emacs" ]] || return 1
+    [[ -f "$ROOTFS_STAGING_DIR/etc/forgeos-systemd-nix" ]] || return 1
 }
 
 [[ -f "$KERNEL_IMAGE" ]] || "$ROOT_DIR/scripts/build-kernel.sh"
-if [[ "$DESKTOP" == "gnome" ]]; then
-    [[ -d "$ROOTFS_STAGING_DIR" && -f "$ROOTFS_STAGING_DIR/etc/gdm3/daemon.conf" ]] || "$ROOT_DIR/scripts/build-gnome-rootfs.sh"
-else
-    normal_rootfs_matches || "$ROOT_DIR/scripts/build-rootfs.sh"
-
-    [[ -f "$OUT_DIR/rootfs.cpio.gz" ]] || "$ROOT_DIR/scripts/build-rootfs.sh"
-fi
+normal_rootfs_matches || "$ROOT_DIR/scripts/build-rootfs.sh"
+[[ -f "$OUT_DIR/rootfs.cpio.gz" ]] || "$ROOT_DIR/scripts/build-rootfs.sh"
 
 EFI_INITRD="$OUT_DIR/rootfs.cpio.gz"
 GRUB_CFG="$OUT_DIR/grub.cfg"
@@ -53,7 +49,7 @@ insmod all_video
 insmod gfxterm
 terminal_output gfxterm console
 set linux_common="root=PARTLABEL=root rootfstype=ext4 rootwait rw console=tty0 console=ttyAMA0,115200 loglevel=7 ignore_loglevel"
-set initrd_common="rdinit=/sbin/init"
+set initrd_common="rdinit=/init"
 set handoff_common="rdinit=/init forgeos.switch_root=1"
 
 menuentry "ForgeOS ARM64 - default" {
@@ -67,8 +63,7 @@ menuentry "ForgeOS ARM64 - firmware framebuffer safe mode" {
 }
 EOF
 
-    if [[ "$DESKTOP" != "gnome" ]]; then
-        cat >> "$GRUB_CFG" <<'EOF'
+    cat >> "$GRUB_CFG" <<'EOF'
 
 menuentry "ForgeOS ARM64 - initramfs-assisted root" {
     search --no-floppy --file --set=esp /EFI/BOOT/FORGEOS.EFI
@@ -84,7 +79,7 @@ menuentry "ForgeOS ARM64 - initramfs framebuffer safe mode" {
 
 menuentry "ForgeOS ARM64 - systemd initramfs" {
     search --no-floppy --file --set=esp /EFI/BOOT/FORGEOS.EFI
-    linux ($esp)/EFI/BOOT/FORGEOS.EFI $linux_common rdinit=/sbin/init
+    linux ($esp)/EFI/BOOT/FORGEOS.EFI $linux_common $initrd_common
     initrd ($esp)/EFI/BOOT/rootfs.cpio.gz
 }
 
@@ -93,20 +88,6 @@ menuentry "ForgeOS ARM64 - EFI stub chainload" {
     chainloader ($esp)/EFI/BOOT/FORGEOS.EFI
 }
 EOF
-    elif [[ "$DESKTOP" == "gnome" ]]; then
-        cat >> "$GRUB_CFG" <<'EOF'
-
-menuentry "ForgeOS ARM64 GNOME - graphical target" {
-    search --no-floppy --file --set=esp /EFI/BOOT/FORGEOS.EFI
-    linux ($esp)/EFI/BOOT/FORGEOS.EFI $linux_common systemd.unit=graphical.target
-}
-
-menuentry "ForgeOS ARM64 - EFI stub chainload" {
-    search --no-floppy --file --set=esp /EFI/BOOT/FORGEOS.EFI
-    chainloader ($esp)/EFI/BOOT/FORGEOS.EFI
-}
-EOF
-    fi
 }
 
 prepare_efi_loader() {
@@ -135,6 +116,31 @@ prepare_efi_loader() {
     esac
 }
 
+normalize_root_image_ownership() {
+    local command_file="$OUT_DIR/rootfs-ownership.debugfs"
+    local path
+
+    : > "$command_file"
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        printf 'set_inode_field /%s uid 0\n' "$path" >> "$command_file"
+        printf 'set_inode_field /%s gid 0\n' "$path" >> "$command_file"
+    done < "$OUT_DIR/rootfs.manifest"
+
+    if [[ -d "$ROOTFS_STAGING_DIR/home/$ROOTFS_USER" ]]; then
+        while IFS= read -r path; do
+            case "$path" in
+                "home/$ROOTFS_USER"|"home/$ROOTFS_USER"/*)
+                    printf 'set_inode_field /%s uid %s\n' "$path" "$ROOTFS_USER_UID" >> "$command_file"
+                    printf 'set_inode_field /%s gid %s\n' "$path" "$ROOTFS_USER_UID" >> "$command_file"
+                    ;;
+            esac
+        done < "$OUT_DIR/rootfs.manifest"
+    fi
+
+    debugfs -w -f "$command_file" "$ROOT_IMAGE" >/dev/null 2>&1
+}
+
 msg "preparing EFI loader"
 prepare_efi_loader
 
@@ -160,13 +166,12 @@ mmd -i "$ESP_IMAGE" ::/EFI
 mmd -i "$ESP_IMAGE" ::/EFI/BOOT
 mcopy -i "$ESP_IMAGE" "$EFI_LOADER" "::/EFI/BOOT/$EFI_BOOT_NAME"
 mcopy -i "$ESP_IMAGE" "$EFI_KERNEL" ::/EFI/BOOT/FORGEOS.EFI
-if [[ "$DESKTOP" != "gnome" ]]; then
-    mcopy -i "$ESP_IMAGE" "$EFI_INITRD" ::/EFI/BOOT/rootfs.cpio.gz
-fi
+mcopy -i "$ESP_IMAGE" "$EFI_INITRD" ::/EFI/BOOT/rootfs.cpio.gz
 
 msg "building ext4 root partition image"
 truncate -s "$ROOT_SIZE" "$ROOT_IMAGE"
-mkfs.ext4 -F -L "$ROOT_LABEL" -d "$ROOTFS_STAGING_DIR" "$ROOT_IMAGE" >/dev/null
+mkfs.ext4 -F -L "$ROOT_LABEL" -E root_owner=0:0 -d "$ROOTFS_STAGING_DIR" "$ROOT_IMAGE" >/dev/null
+normalize_root_image_ownership
 
 msg "embedding partitions into raw disk image"
 dd if="$ESP_IMAGE" of="$IMAGE_PATH" bs=4M seek="$ESP_OFFSET" oflag=seek_bytes conv=notrunc status=none

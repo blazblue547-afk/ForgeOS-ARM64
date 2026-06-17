@@ -12,6 +12,8 @@ OVERLAY_DIR=${OVERLAY_DIR:-"$ROOT_DIR/overlay/rootfs"}
 
 ARCH=${ARCH:-arm64}
 KERNEL_VERSION=${KERNEL_VERSION:-7.1}
+BUSYBOX_VERSION=${BUSYBOX_VERSION:-1.36.1}
+SYSTEMD_VERSION=${SYSTEMD_VERSION:-256}
 NIX_VERSION=${NIX_VERSION:-2.34.0}
 NIX_SYSTEM=${NIX_SYSTEM:-aarch64-linux}
 DESKTOP=${DESKTOP:-console}
@@ -27,18 +29,14 @@ case "$ARCH" in
         ;;
 esac
 case "$DESKTOP" in
-    console|gnome) ;;
+    console) ;;
     *)
-        printf 'error: unsupported DESKTOP=%s\n' "$DESKTOP" >&2
+        printf 'error: unsupported DESKTOP=%s; ForgeOS ARM64 is source-built console only\n' "$DESKTOP" >&2
         exit 1
         ;;
 esac
 if [[ -z "${IMAGE_SIZE_MIB:-}" ]]; then
-    if [[ "$DESKTOP" == "gnome" ]]; then
-        IMAGE_SIZE_MIB=12288
-    else
-        IMAGE_SIZE_MIB=4096
-    fi
+    IMAGE_SIZE_MIB=4096
 fi
 ESP_SIZE_MIB=${ESP_SIZE_MIB:-256}
 BOOTLOADER=${BOOTLOADER:-grub}
@@ -54,7 +52,6 @@ if [[ -z "$CROSS_COMPILE" && "$(uname -m)" != "aarch64" ]]; then
 fi
 CC=${CC:-${CROSS_COMPILE}gcc}
 
-DEBIAN_ARCH=${DEBIAN_ARCH:-arm64}
 KERNEL_MAKE_ARCH=arm64
 KERNEL_DEFCONFIG=${KERNEL_DEFCONFIG:-defconfig}
 KERNEL_IMAGE_TARGET=${KERNEL_IMAGE_TARGET:-Image}
@@ -75,14 +72,22 @@ QEMU_CPU=${QEMU_CPU:-max}
 KERNEL_MAJOR=${KERNEL_VERSION%%.*}
 KERNEL_TARBALL="linux-${KERNEL_VERSION}.tar.xz"
 KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJOR}.x/${KERNEL_TARBALL}"
+BUSYBOX_TARBALL="busybox-${BUSYBOX_VERSION}.tar.bz2"
+BUSYBOX_URL="https://busybox.net/downloads/${BUSYBOX_TARBALL}"
+SYSTEMD_TARBALL="systemd-${SYSTEMD_VERSION}.tar.gz"
+SYSTEMD_URL="https://github.com/systemd/systemd/archive/refs/tags/v${SYSTEMD_VERSION}.tar.gz"
 NIX_TARBALL="nix-${NIX_VERSION}-${NIX_SYSTEM}.tar.xz"
 NIX_URL="https://releases.nixos.org/nix/nix-${NIX_VERSION}/${NIX_TARBALL}"
-GNOME_SUITE=${GNOME_SUITE:-trixie}
-GNOME_MIRROR=${GNOME_MIRROR:-http://deb.debian.org/debian}
 
 KERNEL_SRC_DIR="$SOURCE_DIR/linux-${KERNEL_VERSION}"
+BUSYBOX_SRC_DIR="$SOURCE_DIR/busybox-${BUSYBOX_VERSION}"
+SYSTEMD_SRC_DIR="$SOURCE_DIR/systemd-${SYSTEMD_VERSION}"
 NIX_SRC_DIR="$SOURCE_DIR/nix-${NIX_VERSION}-${NIX_SYSTEM}"
 KERNEL_BUILD_DIR="$BUILD_DIR/linux-${KERNEL_VERSION}"
+BUSYBOX_BUILD_DIR="$BUILD_DIR/busybox-${BUSYBOX_VERSION}"
+BUSYBOX_INSTALL_DIR="$BUILD_DIR/busybox-rootfs"
+SYSTEMD_BUILD_DIR="$BUILD_DIR/systemd-${SYSTEMD_VERSION}"
+SYSTEMD_INSTALL_DIR="$BUILD_DIR/systemd-rootfs"
 MODULES_STAGING_DIR="$STAGING_DIR/modules"
 ROOTFS_STAGING_DIR="$STAGING_DIR/rootfs"
 
